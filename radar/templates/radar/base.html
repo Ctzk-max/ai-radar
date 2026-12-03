@@ -19,6 +19,7 @@
       <nav aria-label="主导航">
         <div class="nav-label">情报</div>
         <a href="{% url 'feed' %}" {% if active == 'all' %}aria-current="page"{% endif %}><span aria-hidden="true">◈</span>全部精选</a>
+        <a href="{% url 'feed' %}?section=opportunities" {% if active == 'opportunities' %}aria-current="page"{% endif %}><span aria-hidden="true">↗</span>待领取</a>
         <a href="{% url 'feed' %}?section=offer" {% if active == 'offer' %}aria-current="page"{% endif %}><span aria-hidden="true">✦</span>AI 羊毛</a>
         <a href="{% url 'feed' %}?section=model" {% if active == 'model' %}aria-current="page"{% endif %}><span aria-hidden="true">◉</span>模型动态</a>
         <a href="{% url 'models' %}" {% if active == 'models' %}aria-current="page"{% endif %}><span aria-hidden="true">▥</span>模型能力</a>

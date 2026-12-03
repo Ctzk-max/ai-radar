@@ -30,11 +30,12 @@ from .security import auth_version, authenticated, private, verify_password
 
 log = logging.getLogger(__name__)
 SECTIONS = {
-    "all": "全部精选", "offer": "AI 羊毛", "model": "模型动态", "cloud": "免费云服务器",
+    "all": "全部精选", "opportunities": "待领取", "offer": "AI 羊毛", "model": "模型动态", "cloud": "免费云服务器",
     "evaluation": "模型评测动态", "tool": "开发工具", "saved": "我的收藏", "claims": "领取记录", "history": "历史记录",
 }
 HELP = {
     "all": "模型更新、免费额度和云服务机会，按重要程度整理。",
+    "opportunities": "近 72 小时有官方证据、当前开放的福利。临期活动排在前面。",
     "offer": "汇总免费额度、试用及学生计划，查看领取条件与核验记录。",
     "model": "追踪模型发布、能力变化、API 价格与平台限制。",
     "cloud": "查看免费算力、数据库及存储的适用条件与条款变更。",
@@ -148,13 +149,24 @@ def service_worker(request):
         content_type="text/javascript",
     )
 
+
+def visible_events(items, profile):
+    items = items.filter(hidden=False)
+    if profile.blocked_categories:
+        items = items.exclude(category__in=profile.blocked_categories)
+    for platform in terms(profile.blocked_platforms)[:25]:
+        items = items.exclude(platform__iexact=platform)
+    return items
+
+
 def filtered(request):
     params = request.GET
+    now = timezone.now()
     section = params.get("section", "all")
     section = section if section in SECTIONS else "all"
-    default_days = 0 if section in {"saved", "claims", "history"} else 3
+    default_days = 0 if section in {"opportunities", "saved", "claims", "history"} else 3
     days = number(params.get("days"), default_days, 0, 3650)
-    order = params.get("order", "priority")
+    order = params.get("order", "deadline" if section == "opportunities" else "priority")
     order = order if order in {"priority", "new", "deadline"} else "priority"
     search = params.get("q", "").strip()[:120]
     filters = {
@@ -169,17 +181,15 @@ def filtered(request):
     elif section == "claims":
         items = items.exclude(claim=Event.Claim.OPEN, claim_note="")
     elif section != "history":
-        items = items.filter(hidden=False)
-        if profile.hide_read and filters["read"] != "read":
+        items = visible_events(items, profile)
+        if profile.hide_read and filters["read"] != "read" and section != "opportunities":
             items = items.filter(Q(read=False) | Q(pinned=True))
-        if profile.blocked_categories:
-            items = items.exclude(category__in=profile.blocked_categories)
-        for platform in terms(profile.blocked_platforms)[:25]:
-            items = items.exclude(platform__iexact=platform)
     if section in Category.values:
         items = items.filter(category=section)
+    if section == "opportunities":
+        items = items.filter(Event.claimable(now))
     if days:
-        items = items.filter(moment__gte=timezone.now() - timedelta(days=days))
+        items = items.filter(moment__gte=now - timedelta(days=days))
     if filters["platform"]:
         items = items.filter(platform__iexact=filters["platform"])
     if filters["trust"] == "official":
@@ -197,15 +207,16 @@ def filtered(request):
         feedback = Event.objects.filter(hidden=True, platform=OuterRef("platform"), category=OuterRef("category"), platform__gt="")
         score = F("priority") + Case(When(Exists(follow), then=Value(18)), default=Value(0))
         score += Case(When(Exists(feedback), then=Value(-16)), default=Value(0))
-        score += Case(When(deadline__lt=timezone.now(), then=Value(-45)), When(claim=Event.Claim.EXPIRED, then=Value(-45)),
+        score += Case(When(deadline__lte=now, then=Value(-45)), When(evidence__superseded=True, then=Value(-45)),
+                      When(evidence__ended=True, then=Value(-45)), When(claim=Event.Claim.EXPIRED, then=Value(-45)),
                       When(claim=Event.Claim.CLAIMED, then=Value(-20)), When(claim=Event.Claim.INELIGIBLE, then=Value(-26)),
                       default=Value(0))
-        score += Case(When(moment__gte=timezone.now() - timedelta(days=1), then=Value(7)), default=Value(0))
+        score += Case(When(moment__gte=now - timedelta(days=1), then=Value(7)), default=Value(0))
         for term in terms(profile.interests)[:12]:
             score += Case(When(Q(title__icontains=term) | Q(summary__icontains=term), then=Value(9)), default=Value(0))
         items = items.annotate(rank=score).order_by("-pinned", "-rank", "-moment", "-pk")
     elif order == "deadline":
-        items = items.order_by("-pinned", Case(When(deadline__gte=timezone.now(), then=Value(0)), default=Value(1)),
+        items = items.order_by("-pinned", Case(When(deadline__gt=now, then=Value(0)), default=Value(1)),
                                F("deadline").asc(nulls_last=True), "-moment", "-pk")
     else:
         items = items.order_by("-pinned", "-moment", "-pk")
@@ -237,18 +248,26 @@ def feed(request):
     result = paginator.get_page(request.GET.get("page"))
     result.object_list = [card(event) for event in result.object_list]
     section = filters["section"]
-    group = Event.objects.filter(discovered_at__gte=timezone.now() - timedelta(days=3), hidden=False)
-    stats = [
-        ("offer", "羊毛机会", group.filter(category=Category.OFFER).count()),
-        ("model", "模型动态", group.filter(category=Category.MODEL).count()),
-        ("cloud", "免费云", group.filter(category=Category.CLOUD).count()),
-        ("saved", "已收藏", Event.objects.filter(bookmarked=True).count()),
-    ]
+    now = timezone.now()
+    stats = []
+    if section == "all":
+        profile = preferences_row()
+        events = visible_events(Event.objects.all(), profile)
+        group = events.annotate(moment=Coalesce("published_at", "discovered_at")).filter(moment__gte=now - timedelta(days=3))
+        if profile.hide_read:
+            group = group.filter(Q(read=False) | Q(pinned=True))
+        stats = [
+            ("opportunities", "待领取", events.filter(Event.claimable(now)).count(), "有近期官方证据"),
+            ("offer", "羊毛线索", group.filter(category=Category.OFFER).count(), "近 3 天"),
+            ("model", "模型动态", group.filter(category=Category.MODEL).count(), "近 3 天"),
+            ("cloud", "免费云", group.filter(category=Category.CLOUD).count(), "近 3 天"),
+        ]
+    heartbeat = Runtime.objects.filter(pk="heartbeat").values_list("at", flat=True).first()
     return page(request, "radar/feed.html", {
         "active": section, "title": SECTIONS[section], "subtitle": HELP.get(section, "查看已采集的更新和来源证据。"),
         "filters": filters, "stats": stats, "results": result, "count": paginator.count,
         "query": urlencode(filters), "platforms": Event.objects.exclude(platform="").order_by("platform").values_list("platform", flat=True).distinct(),
-        "counts_range": "近 3 天发现", "heartbeat": Runtime.objects.filter(pk="heartbeat").values_list("at", flat=True).first(),
+        "heartbeat": heartbeat, "worker_ok": bool(heartbeat and now - heartbeat < Runtime.HEARTBEAT_MAX_AGE),
     })
 
 
@@ -460,7 +479,7 @@ def status_data():
         "total": sources.count(), "healthy": live.filter(streak=0, last_success__isnull=False).count(),
         "failed": live.filter(streak__gt=0).count(), "paused": sources.filter(enabled=False).count(),
         "last_run": recent.at if recent else None, "last_success": live.exclude(last_success=None).order_by("-last_success").values_list("last_success", flat=True).first(),
-        "heartbeat": active, "worker_ok": bool(active and active > timezone.now() - timedelta(minutes=4)),
+        "heartbeat": active, "worker_ok": bool(active and active > timezone.now() - Runtime.HEARTBEAT_MAX_AGE),
         "benchmark_last_success": beats.get("benchmark_ok"), "benchmark_last_attempt": beats.get("benchmark_try"),
         "first_recorded_run": FetchRun.objects.order_by("at").values_list("at", flat=True).first(),
         "runs_last_24h": recent_runs.count(), "successes_last_24h": recent_runs.filter(status="ok").count(),

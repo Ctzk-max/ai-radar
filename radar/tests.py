@@ -15,7 +15,7 @@ from .benchmarks import extract_swe
 from .collector import claim_source, collect_one
 from .discovery import assess_candidates, enqueue_candidates
 from .ingress import protect_ingress
-from .intelligence import canonical, classify, ingest
+from .intelligence import canonical, classify, ingest, offer_evidence
 from .models import Category, Discovery, Event, EventReference, FetchRun, Observation, Preferences, Runtime, Source
 from .network import FetchError, Response, public_url, resolve_public
 from .security import auth_version
@@ -86,6 +86,20 @@ class NetworkTests(SimpleTestCase):
     def test_canonical_removes_tracking_but_preserves_distinct_releases(self):
         self.assertEqual(canonical("https://example.org/path/?utm_source=test&release=new#section"),
                          "https://example.org/path?release=new")
+
+    def test_offer_dates_require_an_explicit_timezone_for_deadline_sorting(self):
+        def details(text):
+            return offer_evidence(Item("官方福利", "https://openai.com/offer", text), True)
+
+        evidence, start, end = details("开始时间 2026-12-03。截止至 2026年12月5日 23：59（北京时间）。")
+        self.assertIsNone(start)
+        self.assertEqual(evidence["reported_start"], "2026-12-03")
+        self.assertEqual(end.isoformat(), "2026-12-05T23:59:00+08:00")
+        self.assertEqual(details("Offer ends at 2026-12-05 23:59 UTC-5")[2].isoformat(), "2026-12-05T23:59:00-05:00")
+        evidence, _, end = details("截止时间 2026-12-05 23:59 CST")
+        self.assertIsNone(end)
+        self.assertEqual(evidence["reported_deadline"], "2026-12-05 23:59")
+        self.assertIsNone(details("Offer ends on 2026-02-30T00:00:00Z")[2])
 
     def test_benchmark_preserves_harness_and_checked_status(self):
         data = {"leaderboards": [{"name": "Verified", "results": [
@@ -185,6 +199,43 @@ class CollectionTests(TestCase):
         self.assertEqual(event.eligibility()[0], "可以领取")
         self.assertEqual(EventReference.objects.count(), 2)
 
+    def test_new_official_snapshot_retires_older_terms_without_changing_user_notes(self):
+        url = "https://openai.com/students"
+        current = Item("Students", url, "This offer is always free.", snapshot=True, version="old")
+        closed = Item("Students", url, "This program has ended.", snapshot=True, version="new")
+        self.assertEqual(ingest(self.source, [current]), 1)
+        historical = Event.objects.get()
+        historical.bookmarked = True
+        historical.claim_note = "old offer note"
+        historical.save(update_fields=["bookmarked", "claim_note"])
+        self.source.fingerprints = ["old"]
+        self.assertEqual(ingest(self.source, [closed]), 1)
+        historical.refresh_from_db()
+        self.assertTrue(historical.bookmarked)
+        self.assertEqual(historical.claim_note, "old offer note")
+        self.assertEqual(historical.eligibility()[0], "已有更新")
+        self.assertEqual(Event.objects.exclude(pk=historical.pk).get().eligibility()[0], "已结束")
+        self.assertFalse(Event.objects.filter(Event.claimable(timezone.now())).exists())
+        self.source.fingerprints = ["old", "new"]
+        self.assertEqual(ingest(self.source, [current]), 0)
+        historical.refresh_from_db()
+        self.assertEqual(historical.eligibility()[0], "可以领取")
+
+    def test_official_terms_get_a_full_daily_recheck_and_keep_cache_between_checks(self):
+        self.source.etag = '"old"'
+        self.source.save(update_fields=["etag"])
+        observed_etags = []
+
+        def fetch(source):
+            observed_etags.append(source.etag)
+            return Batch("rss", source.url, [self.item()], etag='"new"')
+
+        with patch("radar.collector.collect_source", side_effect=fetch):
+            collect_one(self.source.pk, manual=True)
+            collect_one(self.source.pk, manual=True)
+        self.assertEqual(observed_etags, ["", '"new"'])
+        self.assertTrue(Runtime.objects.filter(pk=f"reverify:{self.source.pk}").exists())
+
     def test_similar_event_deduplicates_but_versions_stay_distinct(self):
         source = Source.objects.create(name="Tool", url="https://example.org/", category=Category.TOOL)
         ingest(source, [
@@ -275,6 +326,30 @@ class WebTests(TestCase):
     def event(self, title="Provider free credits", **values):
         return Event.objects.create(title=title, normalized=title.casefold(), category=Category.OFFER,
                                     platform="Example", canonical_url="https://example.org/offer", **values)
+
+    def test_opportunities_show_only_current_official_offers_with_nearest_deadline_first(self):
+        now = timezone.now()
+        self.login()
+        Preferences.objects.create(pk=1, hide_read=True)
+        permanent = self.event("Evergreen original terms", first_party=True, checked_at=now, evidence={"ongoing": True})
+        urgent = self.event("Ends soon original terms", first_party=True, checked_at=now, deadline=now + timedelta(hours=8),
+                            read=True, evidence={"official_url": "https://example.org/offer", "benefit": "Official excerpt"})
+        self.event("Unverified rumor", checked_at=now, deadline=now + timedelta(days=1))
+        stale = self.event("Old check", first_party=True, checked_at=now - timedelta(days=4), evidence={"ongoing": True})
+        self.event("Ended", first_party=True, checked_at=now, deadline=now - timedelta(minutes=1))
+        self.event("Claimed", first_party=True, checked_at=now, evidence={"ongoing": True}, claim=Event.Claim.CLAIMED)
+        self.event("New terms available", first_party=True, checked_at=now, evidence={"ongoing": True, "superseded": True})
+        self.event("Ambiguous start", first_party=True, checked_at=now, evidence={"ongoing": True, "reported_start": "2026-12-10"})
+        self.event("Ambiguous cutoff", first_party=True, checked_at=now, evidence={"ongoing": True, "reported_deadline": "2026-12-15"})
+
+        self.assertEqual(stale.eligibility(now)[0], "待复核")
+        response = self.client.get("/", {"section": "opportunities"})
+        self.assertContains(response, "官方入口")
+        self.assertContains(response, "Official excerpt")
+        self.assertContains(response, "采集心跳未更新")
+        data = self.client.get("/api/feed/", {"section": "opportunities"}).json()
+        self.assertEqual([row["id"] for row in data["items"]], [urgent.pk, permanent.pk])
+        self.assertEqual([row["status"] for row in data["items"]], ["即将截止", "可以领取"])
 
     def test_source_directory_displays_author_subscription_and_manual_forum_link(self):
         call_command("seed_sources", stdout=StringIO())

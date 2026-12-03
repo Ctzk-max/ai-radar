@@ -6,12 +6,13 @@
     <h1>{{ title }}</h1>
     <p>{{ subtitle }}</p>
   </div>
-  {% if heartbeat %}<a class="heartbeat" href="{% url 'status' %}">采集心跳 {{ heartbeat|date:"m-d H:i" }}</a>{% endif %}
+  {% if worker_ok %}<a class="heartbeat" href="{% url 'status' %}">采集心跳 {{ heartbeat|date:"m-d H:i" }}</a>
+  {% else %}<a class="heartbeat heartbeat-stale" href="{% url 'status' %}">采集心跳未更新{% if heartbeat %} · {{ heartbeat|date:"m-d H:i" }}{% endif %}</a>{% endif %}
 </header>
 {% if active == 'all' %}
 <section class="stats" aria-label="情报统计">
-  {% for key,label,total in stats %}
-    <a class="stat {{ key }}" href="{% url 'feed' %}?section={{ key }}"><span>{{ label }}</span><strong>{{ total }}</strong><small>{% if key == 'saved' %}累计{% else %}{{ counts_range }}{% endif %}</small></a>
+  {% for key,label,total,period in stats %}
+    <a class="stat {{ key }}" href="{% url 'feed' %}?section={{ key }}"><span>{{ label }}</span><strong>{{ total }}</strong><small>{{ period }}</small></a>
   {% endfor %}
 </section>
 {% endif %}
@@ -62,19 +63,33 @@
         {% if event.claim != 'open' %}<span class="tag muted">{{ event.get_claim_display }}</span>{% endif %}
       </div>
       <h3><a href="{% url 'event' event.pk %}">{{ event.title }}</a></h3>
-      {% if event.summary %}<p class="summary">{{ event.summary|truncatechars:245 }}</p>{% endif %}
+      {% if active == 'opportunities' and event.evidence.benefit %}
+        <p class="summary">{{ event.evidence.benefit|truncatechars:190 }}</p>
+      {% elif event.summary %}<p class="summary">{{ event.summary|truncatechars:245 }}</p>{% endif %}
+      {% if active == 'opportunities' %}
+        <div class="event-dates">
+          {% if event.deadline %}<span>截止 {{ event.deadline|date:"n月j日 H:i T" }}</span>{% endif %}
+          <span>官方核对 {{ event.checked_at|date:"n月j日 H:i" }}</span>
+        </div>
+      {% endif %}
       <div class="event-foot">
         <div class="event-dates">
           {% with ref=event.references.all.0 %}{% if ref %}<span>{{ ref.source_name }}{% if event.references.all|length > 1 %} +{{ event.references.all|length|add:"-1" }}{% endif %}</span>{% endif %}{% endwith %}
           <span>发布 {{ event.published_at|date:"m-d H:i"|default:"未知" }}</span>
           <span>发现 {{ event.discovered_at|date:"m-d H:i" }}</span>
         </div>
-        <a href="{{ event.canonical_url }}" target="_blank" rel="noopener noreferrer">原文</a>
+        {% if active == 'opportunities' and event.evidence.official_url %}
+          <a href="{{ event.evidence.official_url }}" target="_blank" rel="noopener noreferrer">官方入口</a>
+        {% else %}<a href="{{ event.canonical_url }}" target="_blank" rel="noopener noreferrer">原文</a>{% endif %}
       </div>
       {% include 'radar/event_actions.html' %}
     </article>
   {% empty %}
-    <div class="panel empty"><span class="empty-mark" aria-hidden="true">◈</span><h3>没有匹配的情报</h3><p>可扩大时间范围或清除筛选条件。</p><a class="button" href="?section={{ filters.section }}&days=0">查看全部时间</a></div>
+    {% if active == 'opportunities' %}
+      <div class="panel empty"><h3>没有符合条件的待领取福利</h3><a class="button" href="?section=offer">查看全部羊毛线索</a></div>
+    {% else %}
+      <div class="panel empty"><span class="empty-mark" aria-hidden="true">◈</span><h3>没有匹配的情报</h3><p>可扩大时间范围或清除筛选条件。</p><a class="button" href="?section={{ filters.section }}&days=0">查看全部时间</a></div>
+    {% endif %}
   {% endfor %}
 </section>
 {% if results.has_other_pages %}

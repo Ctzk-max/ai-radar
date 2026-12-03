@@ -1,4 +1,7 @@
+from datetime import timedelta
+
 from django.db import models
+from django.db.models import Q
 from django.utils import timezone
 
 
@@ -56,6 +59,9 @@ class Source(models.Model):
 
 
 class Event(models.Model):
+    OFFER_CHECK_MAX_AGE = timedelta(days=3)
+    OFFER_ENDING_SOON = timedelta(days=3)
+
     class Claim(models.TextChoices):
         OPEN = "open", "未领取"
         CLAIMED = "claimed", "已领取"
@@ -85,19 +91,35 @@ class Event(models.Model):
     claim_note = models.CharField(max_length=800, blank=True)
     claimed_at = models.DateTimeField(null=True, blank=True)
 
-    def eligibility(self):
+    @classmethod
+    def claimable(cls, now):
+        return (
+            Q(category__in=(Category.OFFER, Category.CLOUD), claim=cls.Claim.OPEN, first_party=True,
+              checked_at__gte=now - cls.OFFER_CHECK_MAX_AGE)
+            & (Q(evidence__ended__isnull=True) | Q(evidence__ended=False))
+            & (Q(evidence__superseded__isnull=True) | Q(evidence__superseded=False))
+            & (Q(starts_at__lte=now) | Q(starts_at__isnull=True, evidence__reported_start__isnull=True))
+            & (Q(deadline__gt=now) | Q(deadline__isnull=True, evidence__ongoing=True, evidence__reported_deadline__isnull=True))
+        )
+
+    def eligibility(self, now=None):
         if not self.first_party:
             return "尚未核实", "warning"
-        now = timezone.now()
+        now = now or timezone.now()
+        if self.evidence.get("superseded"):
+            return "已有更新", "muted"
         if self.deadline and self.deadline <= now or self.evidence.get("ended"):
             return "已结束", "muted"
         if self.starts_at and self.starts_at > now:
             return "尚未开始", "muted"
-        if self.deadline:
-            if (self.deadline - now).total_seconds() <= 72 * 3600:
+        if (not self.starts_at and self.evidence.get("reported_start")
+                or not self.deadline and self.evidence.get("reported_deadline")):
+            return "时间待确认", "warning"
+        if self.deadline or self.evidence.get("ongoing"):
+            if not self.checked_at or self.checked_at < now - self.OFFER_CHECK_MAX_AGE:
+                return "待复核", "warning"
+            if self.deadline and self.deadline - now <= self.OFFER_ENDING_SOON:
                 return "即将截止", "warning"
-            return "可以领取", "success"
-        if self.evidence.get("ongoing"):
             return "可以领取", "success"
         return "时间未知", "muted"
 
@@ -131,6 +153,8 @@ class Preferences(models.Model):
 
 
 class Runtime(models.Model):
+    HEARTBEAT_MAX_AGE = timedelta(minutes=4)
+
     key = models.CharField(max_length=20, primary_key=True)
     at = models.DateTimeField(default=timezone.now)
 

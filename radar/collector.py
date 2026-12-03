@@ -1,4 +1,3 @@
-import hashlib
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -13,8 +12,8 @@ from .adapters import collect_source
 from .backup import sqlite_daily_backup
 from .benchmarks import update_benchmarks
 from .discovery import assess_candidates, discovery_scan_due, enqueue_candidates
-from .intelligence import canonical, ingest
-from .models import Event, EventReference, FetchRun, LoginWindow, Runtime, Source
+from .intelligence import canonical, ingest, reference_digest, source_digest
+from .models import Category, Event, EventReference, FetchRun, LoginWindow, Runtime, Source
 from .network import FetchError
 from .specifications import refresh_specs
 
@@ -39,8 +38,12 @@ def collect_one(source_id, manual=False):
         return None
     started = time.monotonic()
     error, retry, batch, status = "", 0, None, "ok"
+    check_key = f"reverify:{source.pk}"
+    check_terms = source.trust == Source.Trust.OFFICIAL and source.category in {"", Category.OFFER, Category.CLOUD}
     try:
-        if discovery_scan_due(source, timezone.now()):
+        now = timezone.now()
+        reverify_due = check_terms and not Runtime.objects.filter(pk=check_key, at__gte=now - timedelta(hours=24)).exists()
+        if reverify_due or discovery_scan_due(source, now):
             source.etag = source.last_modified = ""
         batch = collect_source(source)
     except FetchError as exc:
@@ -63,10 +66,12 @@ def collect_one(source_id, manual=False):
             if batch.fingerprints:
                 locked.fingerprints = batch.fingerprints
             if locked.fingerprints and batch.kind == Source.Kind.WEB:
-                digest = hashlib.sha256((canonical(batch.url) + locked.fingerprints[-1]).encode()).hexdigest()
-                event_id = EventReference.objects.filter(digest=digest, source=locked).values_list("event_id", flat=True).first()
-                if event_id:
-                    Event.objects.filter(pk=event_id, first_party=True).update(checked_at=now)
+                digest = reference_digest(canonical(batch.url), locked.fingerprints[-1])
+                event_ids = EventReference.objects.filter(digest__in=(digest, source_digest(digest, locked.pk)),
+                                                          source=locked).values_list("event_id", flat=True)
+                Event.objects.filter(pk__in=event_ids, first_party=True).update(checked_at=now)
+            if check_terms and not batch.unchanged:
+                Runtime.objects.update_or_create(pk=check_key, defaults={"at": now})
             locked.etag = batch.etag[:300]
             locked.last_modified = batch.modified[:140]
             locked.last_success = now
@@ -130,7 +135,8 @@ def maintenance():
         LoginWindow.objects.filter(at__lt=now - timedelta(days=1)).delete()
         Session.objects.filter(expire_date__lt=now).delete()
         Runtime.objects.filter(pk__startswith="hour:", at__lt=now - timedelta(days=45)).delete()
-        Runtime.objects.filter(pk__startswith="discovery:", at__lt=now - timedelta(days=45)).delete()
+        Runtime.objects.filter(Q(pk__startswith="discovery:") | Q(pk__startswith="reverify:"),
+                               at__lt=now - timedelta(days=45)).delete()
         Runtime.objects.update_or_create(pk="maintenance", defaults={"at": now})
 
 

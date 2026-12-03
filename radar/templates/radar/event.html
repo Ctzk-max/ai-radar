@@ -21,8 +21,8 @@
       <dl class="values">
         <dt>核验状态</dt><dd>{% if event.first_party %}记录来自平台官方资料{% else %}尚未核实{% endif %}</dd>
         <dt>最近核验</dt><dd>{{ event.checked_at|date:"Y-m-d H:i"|default:"未知" }}</dd>
-        <dt>开始时间</dt><dd>{{ event.starts_at|date:"Y-m-d H:i T"|default:"未知，见原文" }}</dd>
-        <dt>截止时间</dt><dd>{{ event.deadline|date:"Y-m-d H:i T"|default:"未知，见原文" }}</dd>
+        <dt>开始时间</dt><dd>{% if event.starts_at %}{{ event.starts_at|date:"Y-m-d H:i T" }}{% elif event.evidence.reported_start %}{{ event.evidence.reported_start }} · 原文时间不完整{% else %}未知{% endif %}</dd>
+        <dt>截止时间</dt><dd>{% if event.deadline %}{{ event.deadline|date:"Y-m-d H:i T" }}{% elif event.evidence.reported_deadline %}{{ event.evidence.reported_deadline }} · 原文时间不完整{% else %}未知{% endif %}</dd>
         {% for label,value in event.details %}<dt>{{ label }}</dt><dd>{{ value|default:"暂无可提取信息" }}</dd>{% endfor %}
       </dl>
     </section>

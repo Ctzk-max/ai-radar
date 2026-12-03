@@ -73,6 +73,7 @@ h3 { font-size: 1.06rem; }
 .page-head .event-meta { margin-top: .75rem; }
 .eyebrow { font-size: .82rem; font-weight: 740; color: var(--brand); letter-spacing: .12em; margin-bottom: .25rem; }
 .heartbeat { font-size: .86rem; color: var(--green); background: var(--green-soft); border-radius: 99px; padding: .33rem .7rem; white-space: nowrap; text-decoration: none; }
+.heartbeat-stale { color: var(--amber); background: var(--amber-soft); }
 .heartbeat::before { content: ""; display: inline-block; width: .43rem; height: .43rem; border-radius: 50%; margin-right: .38rem; background: currentColor; vertical-align: .11rem; }
 .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .75rem; margin: 0 0 1.25rem; }
 .stat { border: 1px solid var(--stroke); border-radius: 12px; min-width: 0; background: var(--panel); padding: .75rem .95rem; color: var(--sub); text-decoration: none; box-shadow: var(--shadow); }

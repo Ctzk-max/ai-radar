@@ -8,7 +8,7 @@ from urllib.parse import urljoin, urlsplit
 import feedparser
 from bs4 import BeautifulSoup
 
-from .models import Source
+from .models import Category, Source
 from .network import FetchError, public_url, safe_get
 
 X_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}
@@ -195,6 +195,8 @@ def extract_web(response, source):
     if len(text) < 60 or re.search(r"^(just a moment|access denied|verify (?:that )?you are human|attention required)", title, re.I):
         raise FetchError("页面内容不足或访问受限")
     candidates = re.split(r"[,，\n]+", source.keywords)
+    if source.trust == Source.Trust.OFFICIAL and source.category in {Category.OFFER, Category.CLOUD}:
+        candidates = ["no end date", "offer has ended", "program has ended", "活动已结束", "截止时间", "截止至", *candidates]
     matches = []
     for term in [i.strip() for i in candidates if i.strip()][:20]:
         for match in list(re.finditer(re.escape(term), text, re.I))[:3]:
@@ -206,13 +208,14 @@ def extract_web(response, source):
     relevant = " … ".join(matches)[:5800] if matches else text[:5800]
     fingerprint = hashlib.sha256(relevant.encode()).hexdigest()[:24]
     known = source.fingerprints or []
-    if known and fingerprint == known[-1]:
+    same_snapshot = bool(known and fingerprint == known[-1])
+    if same_snapshot and not (source.trust == Source.Trust.OFFICIAL and source.category in {Category.OFFER, Category.CLOUD}):
         return Batch(Source.Kind.WEB, response.url, fingerprints=known)
-    if known:
+    if known and not same_snapshot:
         title = f"{title} · 条款变更"
     return Batch(Source.Kind.WEB, response.url, [
         Item(title, response.url, relevant, snapshot=True, version=fingerprint, links=references(section, response.url)),
-    ], [*known[-29:], fingerprint])
+    ], known if same_snapshot else [*known[-29:], fingerprint])
 
 
 def collect_source(source):

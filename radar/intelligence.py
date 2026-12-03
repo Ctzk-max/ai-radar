@@ -31,6 +31,8 @@ FORUM_CLOUD = r"云服务器|云主机|免费云|云计算|对象存储|免费�
 FORUM_FREE = r"免费|限免|赠金|赠送|送(?:额度|服务器)|0元|零元|\bfree(?: tier| plan| credits?)?\b"
 FORUM_TOOL = r"工具|客户端|插件|命令行|桌面端|工作流|开源项目|代码助手|模型网关|浏览器扩展|软件|助手|[目项]录"
 FORUM_INFRA_TOOL = r"\bSSH\b|\bKubernetes\b|\bK8s\b|服务器运维"
+OFFER_ENDED = r"(?:this |the )(?:offer|promotion|program) (?:has ended|is no longer available)|活动(?:已结束|已下线)|停止申请|已停止领取"
+OFFER_ONGOING = r"(?<!not )(?<!no longer )\b(?:always free|free forever|free tier has no end date)\b|(?<!不再)永久免费"
 STOP = {"the", "and", "with", "for", "from", "new", "now", "is", "of", "to", "a", "in", "our", "on"}
 VERSION = re.compile(r"\b\d+(?:\.\d+)+(?:[-.][a-z0-9]+)*\b", re.I)
 
@@ -204,25 +206,75 @@ def excerpt(pattern, value):
 
 
 def explicit_date(pattern, text):
-    found = re.search(pattern + r"[ :：]*(20\d{2}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2}))?)", text, re.I)
+    found = re.search(
+        pattern + r"\s*[:：]?\s*(?P<date>20\d{2}(?:-\d{1,2}-\d{1,2}|年\s*\d{1,2}月\s*\d{1,2}日))"
+                  r"(?:(?:T|\s+|(?<=日))(?P<clock>\d{1,2}:\d{2}(?::\d{2})?)"
+                  r"(?:[ ]*\(?(?P<zone>北京时间|中国标准时间|Z\b|(?:UTC|GMT)(?:[+-]\d{1,2}(?::?\d{2})?)?|"
+                  r"[+-]\d{2}:?\d{2})\)?)?)?",
+        unicodedata.normalize("NFKC", text), re.I,
+    )
     if not found:
-        return None
-    value = found.group(1)
-    # A calendar date without timezone/time is not interpreted as an exact cutoff.
-    return date_value(value) if "T" in value else None
+        return None, ""
+    year, month, day = (int(i) for i in re.findall(r"\d+", found["date"]))
+    try:
+        date = datetime(year, month, day).date()
+    except ValueError:
+        return None, ""
+    clock, zone = found["clock"], found["zone"]
+    if not clock or not zone:
+        return None, f"{date}{' ' + clock if clock else ''}"
+    if zone in {"北京时间", "中国标准时间"}:
+        offset = "+08:00"
+    elif zone.upper() in {"Z", "UTC", "GMT"}:
+        offset = "+00:00"
+    else:
+        amount = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", zone, re.I)
+        if not amount or int(amount[2]) >= 24 or int(amount[3] or "0") >= 60:
+            return None, ""
+        offset = f"{amount[1]}{int(amount[2]):02d}:{int(amount[3] or '0'):02d}"
+    hour, minute, second = (int(i) for i in (clock + (":00" if clock.count(":") == 1 else "")).split(":"))
+    return date_value(f"{date}T{hour:02d}:{minute:02d}:{second:02d}{offset}"), ""
 
 
 def offer_evidence(item, verified):
-    text = item.summary
+    text = f"{item.title}。{item.summary}" if item.title else item.summary
     data = {key: value for key, label, pattern in DETAILS if (value := excerpt(pattern, text))}
-    ongoing = bool(item.snapshot and re.search(r"\balways free\b|\bfree forever\b|永久免费", text, re.I))
-    ended = bool(re.search(r"(?:this |the )(?:offer|promotion|program) (?:has ended|is no longer available)|活动已结束", text, re.I))
+    ongoing = bool(item.snapshot and re.search(OFFER_ONGOING, text, re.I))
+    ended = bool(re.search(OFFER_ENDED, text, re.I))
     data["ongoing"] = verified and ongoing and not ended
     data["ended"] = verified and ended
     if verified:
         data["official_url"] = item.url
-    return data, explicit_date(r"(?:starts? on|begins? on|开始时间)", text), explicit_date(
-        r"(?:expires(?: on)?|ends on|valid until|apply by|截止时间)", text)
+    begins, start_label = explicit_date(r"(?:starts? (?:on|at)|begins? (?:on|at)|开始时间|活动开始)", text)
+    ends, end_label = explicit_date(r"(?:expires(?: on| at)?|ends (?:on|at)|valid until|apply by|截止时间|截止至|有效期至|截至)", text)
+    if start_label:
+        data["reported_start"] = start_label
+    if end_label:
+        data["reported_deadline"] = end_label
+    return data, begins, ends
+
+
+def reference_digest(url, version):
+    return hashlib.sha256((url + version).encode()).hexdigest()
+
+
+def source_digest(digest, source_id):
+    return hashlib.sha256(f"{digest}:{source_id}".encode()).hexdigest()
+
+
+def supersede_snapshots(source, url, current_version):
+    digests = set()
+    for version in source.fingerprints:
+        if version != current_version:
+            digest = reference_digest(url, version)
+            digests.update((digest, source_digest(digest, source.pk)))
+    if not digests:
+        return
+    event_ids = EventReference.objects.filter(source=source, digest__in=digests).values_list("event_id", flat=True)
+    for event in Event.objects.filter(pk__in=event_ids, first_party=True, category__in=(Category.OFFER, Category.CLOUD)):
+        if not event.evidence.get("superseded"):
+            event.evidence = {**event.evidence, "superseded": True}
+            event.save(update_fields=["evidence"])
 
 
 def similar(category, platform, item, norm, cutoff):
@@ -258,17 +310,24 @@ def ingest(source, items, now=None):
         if not category:
             continue
         url = canonical(item.url)
-        digest = hashlib.sha256((url + item.version).encode()).hexdigest()
+        digest = reference_digest(url, item.version)
         reference = EventReference.objects.select_related("event").filter(digest=digest).first()
         event = reference.event if reference else None
         platform = source.platform or infer_platform(item.title)
         norm = normalized(item.title)
         is_offer = category in {Category.OFFER, Category.CLOUD}
-        verified = first_party(source, item.url) and (not is_offer or bool(re.search(PROMO + "|" + FREE, item.summary, re.I)))
+        official = first_party(source, item.url)
+        verified = official and (not is_offer or bool(re.search(PROMO + "|" + FREE + "|" + OFFER_ENDED, item.summary, re.I)))
+        offer_details = offer_evidence(item, verified) if is_offer else None
+        if official and is_offer and item.snapshot:
+            supersede_snapshots(source, url, item.version)
         if reference and reference.source_id == source.pk:
-            if verified and is_offer and (not event.checked_at or event.checked_at < now - timedelta(days=1)):
-                Event.objects.filter(pk=event.pk).update(checked_at=now)
-            continue
+            if not (verified and is_offer):
+                continue
+            if offer_details == (event.evidence, event.starts_at, event.deadline):
+                if not event.checked_at or event.checked_at < now - timedelta(days=1):
+                    Event.objects.filter(pk=event.pk).update(checked_at=now)
+                continue
         if not event:
             event = similar(category, platform, item, norm, now - timedelta(days=9))
         if not event and not item.snapshot:
@@ -295,12 +354,12 @@ def ingest(source, items, now=None):
             event.platform = platform
             event.summary = clean(item.summary) or event.summary
         if is_offer and (verified or not event.first_party):
-            evidence, begins, ends = offer_evidence(item, verified)
+            evidence, begins, ends = offer_details
             event.evidence = evidence or event.evidence
             event.starts_at, event.deadline = begins, ends
         event.save(update_fields=["priority", "first_party", "checked_at", "canonical_url", "platform",
                                   "summary", "evidence", "starts_at", "deadline"])
-        association = digest if not reference else hashlib.sha256(f"{digest}:{source.pk}".encode()).hexdigest()
+        association = digest if not reference or reference.source_id == source.pk else source_digest(digest, source.pk)
         EventReference.objects.get_or_create(digest=association, defaults={
             "event": event, "source": source, "source_name": source.name, "url": url,
             "trust": Source.Trust.OFFICIAL if verified else (
